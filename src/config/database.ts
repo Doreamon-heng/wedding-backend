@@ -8,7 +8,7 @@ export const connectDatabase = async (): Promise<void> => {
     await mongoose.connect(env.MONGODB_URI);
     logger.info('MongoDB connected successfully');
   } catch (error) {
-    logger.error({ err: error }, 'MongoDB connection failed');
+    logger.error({ err: error }, 'Database connection failed');
     throw error;
   }
 };
@@ -16,9 +16,9 @@ export const connectDatabase = async (): Promise<void> => {
 export const disconnectDatabase = async (): Promise<void> => {
   try {
     await mongoose.disconnect();
-    logger.info('MongoDB disconnected successfully');
+    logger.info('Database disconnected successfully');
   } catch (error) {
-    logger.error({ err: error }, 'MongoDB disconnection failed');
+    logger.error({ err: error }, 'Database disconnection failed');
     throw error;
   }
 };
