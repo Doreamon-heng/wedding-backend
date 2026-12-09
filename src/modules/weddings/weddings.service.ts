@@ -1,92 +1,716 @@
+import { randomUUID } from 'node:crypto';
+import type { PoolClient, QueryResultRow } from 'pg';
+
+import { pool } from '../../config/database.js';
 import { AppError } from '../../middlewares/error-handler.js';
 import { writeAudit } from '../audit-logs/audit.service.js';
-import { Wedding } from './wedding.model.js';
-import { weddingRepository } from './wedding.repository.js';
-import { WeddingParticipation } from '../guests/wedding-participation.model.js';
-import { GiftRecord } from '../gifts/gift-record.model.js';
 import { reportsService } from '../reports/reports.service.js';
-import { User } from '../users/user.model.js';
 
-function weddingForRole<T extends { toObject: () => Record<string, any> }>(wedding: T, role: string) {
-  const data = wedding.toObject();
-  if (role === 'staff' || role === 'accountant') for (const side of ['groom', 'bride']) if (data[side]) { delete data[side].phone; delete data[side].address; delete data[side].photo; }
+type WeddingUser = {
+  id: string;
+  role: string;
+  weddingIds: string[];
+  accountType?: string;
+};
+
+type WeddingRow = QueryResultRow & {
+  id: string;
+  data: Record<string, any>;
+  version: number;
+  created_at: Date | string;
+  updated_at: Date | string | null;
+};
+
+type WeddingInput = Record<string, unknown>;
+
+const OWNER_FIELDS = [
+  'groom',
+  'bride',
+  'ownersArchivedAt',
+  'groomNameKh',
+  'groomNameEn',
+  'groomNameZh',
+  'brideNameKh',
+  'brideNameEn',
+  'brideNameZh',
+];
+
+function mapWedding(row: WeddingRow) {
+  return {
+    ...row.data,
+    id: row.id,
+    _id: row.id,
+    version: row.version,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function weddingForRole(wedding: ReturnType<typeof mapWedding>, role: string) {
+  const data = structuredClone(wedding) as Record<string, unknown>;
+
+  if (role === 'staff' || role === 'accountant') {
+    for (const side of ['groom', 'bride'] as const) {
+      const owner = data[side];
+
+      if (
+        owner !== null &&
+        typeof owner === 'object' &&
+        !Array.isArray(owner)
+      ) {
+        const ownerData = owner as Record<string, unknown>;
+
+        delete ownerData.phone;
+        delete ownerData.address;
+        delete ownerData.photo;
+      }
+    }
+  }
+
   return data;
 }
 
+function hasOwnerFields(input: WeddingInput): boolean {
+  return OWNER_FIELDS.some((key) => key in input);
+}
+
+function validateDate(value: unknown, field: string): string | null {
+  if (value === undefined || value === null || value === '') {
+    return null;
+  }
+
+  const date = new Date(String(value));
+
+  if (Number.isNaN(date.getTime())) {
+    throw new AppError(400, `Invalid ${field}`);
+  }
+
+  return date.toISOString();
+}
+
+async function findWedding(id: string): Promise<WeddingRow | null> {
+  const result = await pool.query<WeddingRow>(
+    `
+      SELECT id, data, version, created_at, updated_at
+      FROM weddings
+      WHERE id = $1
+      LIMIT 1
+    `,
+    [id],
+  );
+
+  return result.rows[0] ?? null;
+}
+
+async function weddingExists(id: string): Promise<boolean> {
+  const result = await pool.query(
+    `
+      SELECT 1
+      FROM weddings
+      WHERE id = $1
+        AND COALESCE(data->>'archivedAt', '') = ''
+      LIMIT 1
+    `,
+    [id],
+  );
+
+  return result.rowCount === 1;
+}
+
+async function canAccessWedding(
+  id: string,
+  user: WeddingUser,
+): Promise<boolean> {
+  if (user.role === 'admin') return true;
+
+  if (user.weddingIds.includes(id)) return true;
+
+  const result = await pool.query(
+    `
+      SELECT 1
+      FROM weddings
+      WHERE id = $1
+        AND created_by = $2
+      LIMIT 1
+    `,
+    [id, user.id],
+  );
+
+  return result.rowCount === 1;
+}
+
+function assertOwnerPermission(input: WeddingInput, role: string): void {
+  if (role !== 'admin' && hasOwnerFields(input)) {
+    throw new AppError(403, 'Only administrators can manage wedding owners');
+  }
+}
+
+async function insertWedding(
+  client: PoolClient,
+  input: WeddingInput,
+  createdBy: string,
+): Promise<WeddingRow> {
+  const id = randomUUID();
+
+  const data = {
+    ...input,
+    id,
+    _id: id,
+    createdBy,
+    archivedAt: null,
+    version: 0,
+  };
+
+  const result = await client.query<WeddingRow>(
+    `
+      INSERT INTO weddings (
+        id,
+        data,
+        version,
+        created_by,
+        created_at,
+        updated_at
+      )
+      VALUES ($1, $2::jsonb, 0, $3, NOW(), NOW())
+      RETURNING id, data, version, created_at, updated_at
+    `,
+    [id, JSON.stringify(data), createdBy],
+  );
+
+  return result.rows[0]!;
+}
+
 export const weddingsService = {
-  async list(user: { id: string; role: string; weddingIds: string[] }, query: Record<string, unknown>) {
-    const filter: Record<string, unknown> = { archivedAt: null };
-    if (user.role !== 'admin') filter.$and = [{ $or: [{ _id: { $in: user.weddingIds } }, { createdBy: user.id }] }];
-    if (query.status) filter.status = query.status;
-    if (query.from || query.to) filter.weddingDate = { ...(query.from ? { $gte: new Date(String(query.from)) } : {}), ...(query.to ? { $lte: new Date(String(query.to)) } : {}) };
-    if (query.search) {
-      const escaped = String(query.search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const clauses = (filter.$and as unknown[] | undefined) ?? [];
-      clauses.push({ $or: ['groomNameKh','groomNameEn','brideNameKh','brideNameEn','venue'].map((field) => ({ [field]: { $regex: escaped, $options: 'i' } })) });
-      filter.$and = clauses;
+  async list(user: WeddingUser, query: Record<string, unknown>) {
+    const page = Math.max(1, Number(query.page) || 1);
+
+    const limit = Math.min(100, Math.max(1, Number(query.limit) || 25));
+
+    const offset = (page - 1) * limit;
+
+    const values: unknown[] = [];
+    const conditions: string[] = [`COALESCE(data->>'archivedAt', '') = ''`];
+
+    const addValue = (value: unknown): string => {
+      values.push(value);
+      return `$${values.length}`;
+    };
+
+    if (user.role !== 'admin') {
+      const userId = addValue(user.id);
+      const weddingIds = addValue(user.weddingIds);
+
+      conditions.push(`
+        (
+          created_by = ${userId}
+          OR COALESCE(data->'weddingIds', '[]'::jsonb)
+             ?| ARRAY(SELECT jsonb_array_elements_text(${weddingIds}::jsonb))
+        )
+      `);
     }
-    const page = Math.max(1, Number(query.page) || 1); const limit = Math.min(100, Math.max(1, Number(query.limit) || 25));
-    const [data, total] = await Promise.all([weddingRepository.list(filter, page, limit), weddingRepository.count(filter)]);
-    return { data: data.map((wedding) => weddingForRole(wedding, user.role)), meta: { page, limit, total } };
+
+    if (query.status) {
+      conditions.push(`data->>'status' = ${addValue(String(query.status))}`);
+    }
+
+    if (query.from) {
+      const from = validateDate(query.from, 'start date');
+
+      if (from) {
+        conditions.push(
+          `(data->>'weddingDate')::timestamptz >= ${addValue(from)}::timestamptz`,
+        );
+      }
+    }
+
+    if (query.to) {
+      const to = validateDate(query.to, 'end date');
+
+      if (to) {
+        conditions.push(
+          `(data->>'weddingDate')::timestamptz <= ${addValue(to)}::timestamptz`,
+        );
+      }
+    }
+
+    if (query.search) {
+      const search = addValue(`%${String(query.search).trim()}%`);
+
+      conditions.push(`
+        (
+          data->>'groomNameKh' ILIKE ${search}
+          OR data->>'groomNameEn' ILIKE ${search}
+          OR data->>'brideNameKh' ILIKE ${search}
+          OR data->>'brideNameEn' ILIKE ${search}
+          OR data->>'venue' ILIKE ${search}
+        )
+      `);
+    }
+
+    const where = conditions.join(' AND ');
+
+    const countResult = await pool.query<{ total: string }>(
+      `
+        SELECT COUNT(*) AS total
+        FROM weddings
+        WHERE ${where}
+      `,
+      values,
+    );
+
+    const total = Number(countResult.rows[0]?.total ?? 0);
+
+    const dataValues = [...values];
+    dataValues.push(limit, offset);
+
+    const dataResult = await pool.query<WeddingRow>(
+      `
+        SELECT id, data, version, created_at, updated_at
+        FROM weddings
+        WHERE ${where}
+        ORDER BY created_at DESC
+        LIMIT $${dataValues.length - 1}
+        OFFSET $${dataValues.length}
+      `,
+      dataValues,
+    );
+
+    return {
+      data: dataResult.rows.map((row) =>
+        weddingForRole(mapWedding(row), user.role),
+      ),
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit),
+      },
+    };
   },
-  async get(id: string, user: { id: string; role: string; weddingIds: string[] }) {
-    if (user.role !== 'admin' && !user.weddingIds.includes(id) && !(await Wedding.exists({ _id: id, createdBy: user.id }))) throw new AppError(404, 'Wedding not found');
-    const wedding = await Wedding.findOne({ _id: id, archivedAt: null }); if (!wedding) throw new AppError(404, 'Wedding not found'); return weddingForRole(wedding, user.role);
+
+  async get(id: string, user: WeddingUser) {
+    if (!(await canAccessWedding(id, user))) {
+      throw new AppError(404, 'Wedding not found');
+    }
+
+    const result = await pool.query<WeddingRow>(
+      `
+        SELECT id, data, version, created_at, updated_at
+        FROM weddings
+        WHERE id = $1
+          AND COALESCE(data->>'archivedAt', '') = ''
+        LIMIT 1
+      `,
+      [id],
+    );
+
+    const row = result.rows[0];
+
+    if (!row) {
+      throw new AppError(404, 'Wedding not found');
+    }
+
+    return weddingForRole(mapWedding(row), user.role);
   },
-  async statistics(id: string, user: { id: string; role: string; weddingIds: string[] }) {
+
+  async statistics(id: string, user: WeddingUser) {
     const wedding = await this.get(id, user);
-    const [guestCount, giftCount, financial] = await Promise.all([
-      WeddingParticipation.countDocuments({ weddingId: id, archivedAt: null }),
-      GiftRecord.countDocuments({ weddingId: id, deletedAt: null }),
+
+    const [guestResult, giftResult, financial] = await Promise.all([
+      pool.query<{ total: string }>(
+        `
+          SELECT COUNT(*) AS total
+          FROM wedding_participations
+          WHERE wedding_id = $1
+            AND COALESCE(data->>'archivedAt', '') = ''
+        `,
+        [id],
+      ),
+
+      pool.query<{ total: string }>(
+        `
+          SELECT COUNT(*) AS total
+          FROM gift_records
+          WHERE wedding_id = $1
+            AND COALESCE(data->>'deletedAt', '') = ''
+        `,
+        [id],
+      ),
+
       reportsService.summary(id, user),
     ]);
-    return { weddingId: wedding.id, guestCount, giftCount, financial };
+
+    return {
+      weddingId: wedding.id,
+      guestCount: Number(guestResult.rows[0]?.total ?? 0),
+      giftCount: Number(giftResult.rows[0]?.total ?? 0),
+      financial,
+    };
   },
-  async create(input: Record<string, unknown>, user: { id: string; role: string }) {
-    if (user.role !== 'admin' && ['groom', 'bride', 'ownersArchivedAt', 'groomNameKh', 'groomNameEn', 'groomNameZh', 'brideNameKh', 'brideNameEn', 'brideNameZh'].some((key) => key in input)) throw new AppError(403, 'Only administrators can assign wedding owners');
-    const wedding = await Wedding.create({ ...input, createdBy: user.id });
-    await writeAudit({ userId: user.id, weddingId: wedding.id, action: 'create', module: 'weddings', recordId: wedding.id, newData: wedding.toObject() }); return wedding;
-  },
-  async createForOwner(input: Record<string, unknown>, user: { id: string; accountType: string }) {
-    if (user.accountType !== 'weddingOwner') throw new AppError(403, 'Only Wedding Owner accounts can create a wedding this way');
-    const wedding = await Wedding.create({ ...input, status: 'upcoming', createdBy: user.id });
-    const assigned = await User.updateOne({ _id: user.id, accountType: 'weddingOwner' }, { $addToSet: { weddingIds: wedding._id } });
-    if (assigned.matchedCount !== 1) {
-      await Wedding.deleteOne({ _id: wedding._id, createdBy: user.id });
-      throw new AppError(403, 'Wedding Owner account is unavailable');
+
+  async create(input: WeddingInput, user: WeddingUser) {
+    assertOwnerPermission(input, user.role);
+
+    const client = await pool.connect();
+
+    let wedding: WeddingRow;
+
+    try {
+      await client.query('BEGIN');
+
+      wedding = await insertWedding(client, input, user.id);
+
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
     }
-    await writeAudit({ userId: user.id, weddingId: wedding.id, action: 'create', module: 'weddings', recordId: wedding.id, newData: wedding.toObject() });
+
+    const result = mapWedding(wedding);
+
+    await writeAudit({
+      userId: user.id,
+      weddingId: result.id,
+      action: 'create',
+      module: 'weddings',
+      recordId: result.id,
+      newData: result,
+    });
+
+    return result;
+  },
+
+  async createForOwner(input: WeddingInput, user: WeddingUser) {
+    if (user.accountType !== 'weddingOwner') {
+      throw new AppError(
+        403,
+        'Only Wedding Owner accounts can create a wedding this way',
+      );
+    }
+
+    const client = await pool.connect();
+
+    let wedding: WeddingRow;
+
+    try {
+      await client.query('BEGIN');
+
+      const accountResult = await client.query(
+        `
+          SELECT id
+          FROM users
+          WHERE id = $1
+            AND data->>'accountType' = 'weddingOwner'
+            AND data->>'active' = 'true'
+          FOR UPDATE
+        `,
+        [user.id],
+      );
+
+      if (accountResult.rowCount !== 1) {
+        throw new AppError(403, 'Wedding Owner account is unavailable');
+      }
+
+      wedding = await insertWedding(
+        client,
+        {
+          ...input,
+          status: 'upcoming',
+        },
+        user.id,
+      );
+
+      await client.query(
+        `
+          UPDATE users
+          SET
+            data = jsonb_set(
+              data,
+              '{weddingIds}',
+              COALESCE(data->'weddingIds', '[]'::jsonb)
+                || jsonb_build_array($1::text),
+              true
+            ),
+            version = version + 1,
+            updated_at = NOW()
+          WHERE id = $2
+        `,
+        [wedding.id, user.id],
+      );
+
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+
+    const result = mapWedding(wedding);
+
+    await writeAudit({
+      userId: user.id,
+      weddingId: result.id,
+      action: 'create',
+      module: 'weddings',
+      recordId: result.id,
+      newData: result,
+    });
+
+    return result;
+  },
+
+  async update(id: string, input: WeddingInput, user: WeddingUser) {
+    if (!(await canAccessWedding(id, user))) {
+      throw new AppError(404, 'Wedding not found');
+    }
+
+    assertOwnerPermission(input, user.role);
+
+    const version = Number(input.version);
+
+    if (!Number.isInteger(version) || version < 0) {
+      throw new AppError(400, 'A valid wedding version is required');
+    }
+
+    const update = { ...input };
+    delete update.version;
+
+    const result = await pool.query<WeddingRow>(
+      `
+        UPDATE weddings
+        SET
+          data = data || $1::jsonb,
+          version = version + 1,
+          updated_at = NOW()
+        WHERE id = $2
+          AND version = $3
+          AND COALESCE(data->>'archivedAt', '') = ''
+        RETURNING id, data, version, created_at, updated_at
+      `,
+      [JSON.stringify(update), id, version],
+    );
+
+    const row = result.rows[0];
+
+    if (!row) {
+      if (!(await weddingExists(id))) {
+        throw new AppError(404, 'Wedding not found');
+      }
+
+      throw new AppError(409, 'Wedding was modified; reload and retry');
+    }
+
+    const wedding = mapWedding(row);
+
+    await writeAudit({
+      userId: user.id,
+      weddingId: id,
+      action: 'update',
+      module: 'weddings',
+      recordId: id,
+      newData: wedding,
+    });
+
     return wedding;
   },
-  async update(id: string, input: Record<string, unknown>, user: { id: string; role: string; weddingIds: string[] }) {
-    if (user.role !== 'admin' && !user.weddingIds.includes(id) && !(await Wedding.exists({ _id: id, createdBy: user.id }))) throw new AppError(404, 'Wedding not found');
-    if (user.role !== 'admin' && ['groom', 'bride', 'ownersArchivedAt', 'groomNameKh', 'groomNameEn', 'groomNameZh', 'brideNameKh', 'brideNameEn', 'brideNameZh'].some((key) => key in input)) throw new AppError(403, 'Only administrators can edit wedding owners');
-    const version = input.version; const current = await Wedding.findOneAndUpdate({ _id: id, archivedAt: null, version }, { $set: Object.fromEntries(Object.entries(input).filter(([k]) => k !== 'version')), $inc: { version: 1 } }, { new: true, runValidators: true });
-    if (!current) { if (!(await Wedding.exists({ _id: id, archivedAt: null }))) throw new AppError(404, 'Wedding not found'); throw new AppError(409, 'Wedding was modified; reload and retry'); }
-    await writeAudit({ userId: user.id, weddingId: id, action: 'update', module: 'weddings', recordId: id, newData: current.toObject() }); return current;
-  },
-  async updateOwners(id: string, input: { groom: Record<string, unknown>; bride: Record<string, unknown>; version: number }, user: { id: string; role: string; weddingIds: string[] }) {
-    if (user.role !== 'admin') throw new AppError(403, 'Only administrators can manage wedding owners');
-    const current = await Wedding.findOne({ _id: id, archivedAt: null });
-    if (!current) throw new AppError(404, 'Wedding not found');
-    if (current.version !== input.version) throw new AppError(409, 'Wedding was modified; reload and retry');
-    const previousData = { groom: current.groom ? { ...current.groom } : {}, bride: current.bride ? { ...current.bride } : {} };
-    const updated = await Wedding.findOneAndUpdate({ _id: id, archivedAt: null, version: input.version }, { $set: { groom: input.groom, bride: input.bride, ownersArchivedAt: null }, $inc: { version: 1 } }, { new: true, runValidators: true });
-    if (!updated) throw new AppError(409, 'Wedding was modified; reload and retry');
-    const newData = { groom: updated.groom ? { ...updated.groom } : {}, bride: updated.bride ? { ...updated.bride } : {} };
-    await writeAudit({ userId: user.id, weddingId: id, action: 'update_owners', module: 'wedding_owners', recordId: id, previousData, newData });
+
+  async updateOwners(
+    id: string,
+    input: {
+      groom: Record<string, unknown>;
+      bride: Record<string, unknown>;
+      version: number;
+    },
+    user: WeddingUser,
+  ) {
+    if (user.role !== 'admin') {
+      throw new AppError(403, 'Only administrators can manage wedding owners');
+    }
+
+    const current = await findWedding(id);
+
+    if (!current || current.data.archivedAt) {
+      throw new AppError(404, 'Wedding not found');
+    }
+
+    if (current.version !== input.version) {
+      throw new AppError(409, 'Wedding was modified; reload and retry');
+    }
+
+    const previousData = {
+      groom: current.data.groom ?? {},
+      bride: current.data.bride ?? {},
+    };
+
+    const result = await pool.query<WeddingRow>(
+      `
+        UPDATE weddings
+        SET
+          data = data || $1::jsonb,
+          version = version + 1,
+          updated_at = NOW()
+        WHERE id = $2
+          AND version = $3
+          AND COALESCE(data->>'archivedAt', '') = ''
+        RETURNING id, data, version, created_at, updated_at
+      `,
+      [
+        JSON.stringify({
+          groom: input.groom,
+          bride: input.bride,
+          ownersArchivedAt: null,
+        }),
+        id,
+        input.version,
+      ],
+    );
+
+    const row = result.rows[0];
+
+    if (!row) {
+      throw new AppError(409, 'Wedding was modified; reload and retry');
+    }
+
+    const updated = mapWedding(row);
+
+    type WeddingWithOwners = ReturnType<typeof mapWedding> & {
+      groom?: Record<string, unknown>;
+      bride?: Record<string, unknown>;
+    };
+
+    const updatedWedding = updated as WeddingWithOwners;
+
+    await writeAudit({
+      userId: user.id,
+      weddingId: id,
+      action: 'update_owners',
+      module: 'wedding_owners',
+      recordId: id,
+      previousData,
+      newData: {
+        groom: updatedWedding.groom ?? {},
+        bride: updatedWedding.bride ?? {},
+      },
+    });
+
     return updated;
   },
-  async archiveOwners(id: string, user: { id: string; role: string }, restore = false) {
-    if (user.role !== 'admin') throw new AppError(403, 'Only administrators can manage wedding owners');
-    const current = await Wedding.findOne({ _id: id, archivedAt: null });
-    if (!current) throw new AppError(404, 'Wedding not found');
-    const previousData = { groom: current.groom, bride: current.bride, ownersArchivedAt: current.ownersArchivedAt };
-    const ownersArchivedAt = restore ? null : new Date();
-    const updated = await Wedding.findOneAndUpdate({ _id: id, archivedAt: null, version: current.version }, { $set: { ownersArchivedAt }, $inc: { version: 1 } }, { new: true });
-    if (!updated) throw new AppError(409, 'Wedding was modified; reload and retry');
-    await writeAudit({ userId: user.id, weddingId: id, action: restore ? 'restore_owners' : 'archive_owners', module: 'wedding_owners', recordId: id, previousData, newData: { groom: updated.groom, bride: updated.bride, ownersArchivedAt: updated.ownersArchivedAt } });
+
+  async archiveOwners(id: string, user: WeddingUser, restore = false) {
+    if (user.role !== 'admin') {
+      throw new AppError(403, 'Only administrators can manage wedding owners');
+    }
+
+    const current = await findWedding(id);
+
+    if (!current || current.data.archivedAt) {
+      throw new AppError(404, 'Wedding not found');
+    }
+
+    const previousData = {
+      groom: current.data.groom,
+      bride: current.data.bride,
+      ownersArchivedAt: current.data.ownersArchivedAt,
+    };
+
+    const ownersArchivedAt = restore ? null : new Date().toISOString();
+
+    const result = await pool.query<WeddingRow>(
+      `
+        UPDATE weddings
+        SET
+          data = jsonb_set(
+            data,
+            '{ownersArchivedAt}',
+            $1::jsonb,
+            true
+          ),
+          version = version + 1,
+          updated_at = NOW()
+        WHERE id = $2
+          AND version = $3
+          AND COALESCE(data->>'archivedAt', '') = ''
+        RETURNING id, data, version, created_at, updated_at
+      `,
+      [JSON.stringify(ownersArchivedAt), id, current.version],
+    );
+
+    type WeddingWithOwners = ReturnType<typeof mapWedding> & {
+      groom?: Record<string, unknown>;
+      bride?: Record<string, unknown>;
+      ownersArchivedAt?: string | Date | null;
+    };
+
+    const row = result.rows[0];
+
+    if (!row) {
+      throw new AppError(404, 'Wedding not found or update failed.');
+    }
+
+    const updated = mapWedding(row) as WeddingWithOwners;
+
+    await writeAudit({
+      userId: user.id,
+      weddingId: id,
+      action: restore ? 'restore_owners' : 'archive_owners',
+      module: 'wedding_owners',
+      recordId: id,
+      previousData,
+      newData: {
+        groom: updated.groom ?? {},
+        bride: updated.bride ?? {},
+        ownersArchivedAt: updated.ownersArchivedAt ?? null,
+      },
+    });
+
     return updated;
   },
-  async archive(id: string, user: { id: string; role: string; weddingIds: string[] }) { if (user.role !== 'admin' && !user.weddingIds.includes(id) && !(await Wedding.exists({ _id: id, createdBy: user.id }))) throw new AppError(404, 'Wedding not found'); const wedding = await Wedding.findOneAndUpdate({ _id: id, archivedAt: null }, { $set: { archivedAt: new Date() } }, { new: true }); if (!wedding) throw new AppError(404, 'Wedding not found'); await writeAudit({ userId: user.id, weddingId: id, action: 'archive', module: 'weddings', recordId: id }); return wedding; },
+
+  async archive(id: string, user: WeddingUser) {
+    if (!(await canAccessWedding(id, user))) {
+      throw new AppError(404, 'Wedding not found');
+    }
+
+    const archivedAt = new Date().toISOString();
+
+    const result = await pool.query<WeddingRow>(
+      `
+        UPDATE weddings
+        SET
+          data = jsonb_set(
+            data,
+            '{archivedAt}',
+            to_jsonb($1::text),
+            true
+          ),
+          version = version + 1,
+          updated_at = NOW()
+        WHERE id = $2
+          AND COALESCE(data->>'archivedAt', '') = ''
+        RETURNING id, data, version, created_at, updated_at
+      `,
+      [archivedAt, id],
+    );
+
+    const row = result.rows[0];
+
+    if (!row) {
+      throw new AppError(404, 'Wedding not found');
+    }
+
+    const wedding = mapWedding(row);
+
+    await writeAudit({
+      userId: user.id,
+      weddingId: id,
+      action: 'archive',
+      module: 'weddings',
+      recordId: id,
+    });
+
+    return wedding;
+  },
 };
