@@ -1,18 +1,31 @@
-import mongoose from 'mongoose';
+import { app } from './app.js';
+import { connectDatabase, disconnectDatabase, } from './config/database.js';
 import { env } from './config/env.js';
 import { logger } from './config/logger.js';
-export const connectDatabase = async () => {
-    try {
-        await mongoose.connect(env.MONGODB_URI);
-        logger.info('MongoDB connected successfully');
-    }
-    catch (error) {
-        logger.error({ err: error }, 'MongoDB connection failed');
-        throw error;
-    }
-};
-export const disconnectDatabase = async () => {
-    await mongoose.disconnect();
-    logger.info('MongoDB disconnected');
-};
+let shuttingDown = false;
+async function shutdown(signal) {
+    if (shuttingDown)
+        return;
+    shuttingDown = true;
+    logger.info({ signal }, 'Shutting down');
+    server.close(async (error) => {
+        if (error) {
+            logger.error({ err: error }, 'HTTP server close failed');
+        }
+        try {
+            await disconnectDatabase();
+            process.exit(error ? 1 : 0);
+        }
+        catch (disconnectError) {
+            logger.error({ err: disconnectError }, 'Database shutdown failed');
+            process.exit(1);
+        }
+    });
+}
+await connectDatabase();
+const server = app.listen(env.PORT, () => {
+    logger.info({ port: env.PORT }, 'API listening');
+});
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
+process.on('SIGINT', () => void shutdown('SIGINT'));
 //# sourceMappingURL=server.js.map
