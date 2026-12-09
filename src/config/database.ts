@@ -4,7 +4,7 @@ import { logger } from './logger.js';
 
 export async function connectDatabase(): Promise<void> {
   mongoose.set('sanitizeFilter', true);
-  await mongoose.connect(env.MONGODB_URI, {
+  await mongoose.connect(env.DATABASE_URL, {
     serverSelectionTimeoutMS: 10_000,
     autoIndex: env.NODE_ENV !== 'production',
   });
