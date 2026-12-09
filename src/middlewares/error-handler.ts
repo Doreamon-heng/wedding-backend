@@ -17,7 +17,12 @@ export class AppError extends Error {
 }
 
 export const notFoundHandler: RequestHandler = (req, _res, next) => {
-  next(new AppError(404, `Route ${req.method} ${req.path} not found`));
+  next(
+    new AppError(
+      404,
+      `Route ${req.method} ${req.path} not found`,
+    ),
+  );
 };
 
 export const errorHandler: ErrorRequestHandler = (
@@ -26,25 +31,31 @@ export const errorHandler: ErrorRequestHandler = (
   res,
   _next,
 ) => {
-  const requestId = (req as typeof req & {
-    context?: { requestId?: string };
-  }).context?.requestId;
+  const requestId = (
+    req as typeof req & {
+      context?: { requestId?: string };
+    }
+  ).context?.requestId;
 
   const language = (req as ApiRequest).context?.language;
 
+  // Zod validation errors
   if (error instanceof ZodError) {
     res.status(400).json({
       success: false,
-      message: localizedMessage(language, 'validation'),
+      message: 'Validation failed',
       errors: error.issues.map((issue) => ({
         path: issue.path.join('.'),
-        message: localizedMessage(language, 'validation'),
+        message: issue.message,
+        code: issue.code,
       })),
       data: null,
     });
+
     return;
   }
 
+  // Duplicate key errors
   if (
     typeof error === 'object' &&
     error !== null &&
@@ -57,9 +68,11 @@ export const errorHandler: ErrorRequestHandler = (
       errors: [],
       data: null,
     });
+
     return;
   }
 
+  // Mongoose CastError
   if (
     typeof error === 'object' &&
     error !== null &&
@@ -72,9 +85,11 @@ export const errorHandler: ErrorRequestHandler = (
       errors: [],
       data: null,
     });
+
     return;
   }
 
+  // Mongoose ValidationError
   if (
     typeof error === 'object' &&
     error !== null &&
@@ -87,24 +102,34 @@ export const errorHandler: ErrorRequestHandler = (
       errors: [],
       data: null,
     });
+
     return;
   }
 
+  // Application errors
   const appError =
     error instanceof AppError
       ? error
       : new AppError(500, 'Internal server error');
 
-  // Log the original error for debugging.
+  // Log server errors
   if (appError.statusCode >= 500) {
     logger.error(
-      { err: error, requestId, method: req.method, path: req.path },
+      {
+        err: error,
+        requestId,
+        method: req.method,
+        path: req.path,
+      },
       'Request failed',
     );
   } else {
     logger.warn(
       {
-        message: error instanceof Error ? error.message : String(error),
+        message:
+          error instanceof Error
+            ? error.message
+            : String(error),
         statusCode: appError.statusCode,
         requestId,
         method: req.method,
