@@ -1,0 +1,3 @@
+import { z } from 'zod';
+export const registerBackupSchema = z.object({ body: z.object({ provider: z.string().min(1).max(80), externalId: z.string().min(1).max(240), status: z.enum(['queued','running','completed','failed']), startedAt: z.coerce.date().optional(), completedAt: z.coerce.date().optional(), sizeBytes: z.number().int().nonnegative().optional(), checksum: z.string().max(256).optional(), retentionUntil: z.coerce.date().optional(), metadata: z.record(z.string(), z.unknown()).default({}) }) });
+export const verificationSchema = z.object({ params: z.object({ id: z.string().regex(/^[a-f\d]{24}$/i) }), body: z.object({ verified: z.boolean(), checksum: z.string().max(256).optional(), details: z.string().max(1000).optional() }) });
