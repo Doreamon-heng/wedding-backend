@@ -1,21 +1,18 @@
-import { app } from './app.js';
-import { connectDatabase, disconnectDatabase } from './config/database.js';
+import mongoose from 'mongoose';
 import { env } from './config/env.js';
 import { logger } from './config/logger.js';
 
-let shuttingDown = false;
-async function shutdown(signal: string): Promise<void> {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  logger.info({ signal }, 'Shutting down');
-  server.close(async (error) => {
-    if (error) logger.error({ err: error }, 'HTTP server close failed');
-    await disconnectDatabase();
-    process.exit(error ? 1 : 0);
-  });
-}
+export const connectDatabase = async (): Promise<void> => {
+  try {
+    await mongoose.connect(env.MONGODB_URI);
+    logger.info('MongoDB connected successfully');
+  } catch (error) {
+    logger.error({ err: error }, 'MongoDB connection failed');
+    throw error;
+  }
+};
 
-await connectDatabase();
-const server = app.listen(env.PORT, () => logger.info({ port: env.PORT }, 'API listening'));
-process.on('SIGTERM', () => void shutdown('SIGTERM'));
-process.on('SIGINT', () => void shutdown('SIGINT'));
+export const disconnectDatabase = async (): Promise<void> => {
+  await mongoose.disconnect();
+  logger.info('MongoDB disconnected');
+};
