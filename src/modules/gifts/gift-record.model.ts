@@ -22,6 +22,7 @@ const giftRecordSchema = new Schema(
     giftType: { type: String, enum: ['cash', 'physical'], required: true },
     amount: { type: Schema.Types.Decimal128, default: null },
     currency: { type: String, enum: ['USD', 'KHR'], default: null },
+    address: { type: String, trim: true, maxlength: 255, default: null },
     description: { type: String, trim: true, maxlength: 2000, default: null },
     receivedAt: { type: Date, required: true },
     recordedBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },

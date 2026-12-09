@@ -1,58 +1,73 @@
 
 import 'dotenv/config';
-import { Pool } from 'pg';
 import argon2 from 'argon2';
-import { randomUUID } from 'node:crypto';
 
-const databaseUrl = process.env.DATABASE_URL;
-const name = process.env.SEED_ADMIN_NAME;
+import {
+  connectDatabase,
+  disconnectDatabase,
+} from '../src/config/database.js';
+
+import { User } from '../src/modules/users/user.model.js';
+import { permissions } from '../src/constants/permissions.js';
+
+const name = process.env.SEED_ADMIN_NAME?.trim();
 const email = process.env.SEED_ADMIN_EMAIL?.trim().toLowerCase();
 const password = process.env.SEED_ADMIN_PASSWORD;
 
-if (!databaseUrl || !name || !email || !password || password.length < 12) {
-  throw new Error(
-    'Set DATABASE_URL, SEED_ADMIN_NAME, SEED_ADMIN_EMAIL and a password of at least 12 characters.'
-  );
-}
-
-const pool = new Pool({
-  connectionString: databaseUrl,
-  ssl: { rejectUnauthorized: false },
-});
-
-try {
-  const existing = await pool.query(
-    'SELECT id FROM users WHERE email = $1',
-    [email]
-  );
-
-  if (existing.rows.length > 0) {
-    throw new Error('An account with this email already exists.');
+async function seedAdmin(): Promise<void> {
+  if (!name || !email || !password || password.length < 12) {
+    throw new Error(
+      'Set SEED_ADMIN_NAME, SEED_ADMIN_EMAIL and SEED_ADMIN_PASSWORD (minimum 12 characters).',
+    );
   }
 
-  const passwordHash = await argon2.hash(password, {
-    type: argon2.argon2id,
-  });
+  await connectDatabase();
 
-  const admin = {
-    name,
-    email,
-    passwordHash,
-    role: 'admin',
-    accountType: 'admin',
-    active: true,
-    weddingIds: [],
-    permissions: [],
-    tokenVersion: 0,
-  };
+  try {
+    // Check whether the admin email already exists
+    const existingUser = await User.findOne({ email });
 
-  await pool.query(
-    `INSERT INTO users (id, data, version, email)
-     VALUES ($1, $2::jsonb, 0, $3)`,
-    [randomUUID(), JSON.stringify(admin), email]
-  );
+    if (existingUser) {
+      throw new Error(
+        `An account with email ${email} already exists. No changes were made.`,
+      );
+    }
 
-  console.info(`Admin account created for ${email}`);
-} finally {
-  await pool.end();
+    // Hash password using Argon2id
+    const passwordHash = await argon2.hash(password, {
+      type: argon2.argon2id,
+    });
+
+    // Create system administrator
+    const admin = await User.create({
+      name,
+      email,
+      passwordHash,
+      role: 'admin',
+      accountType: 'system',
+      active: true,
+      weddingIds: [],
+      permissions: [...permissions.admin],
+      tokenVersion: 0,
+      passwordChangedAt: new Date(),
+    });
+
+    console.info('================================');
+    console.info('ADMIN ACCOUNT CREATED SUCCESSFULLY');
+    console.info('================================');
+    console.info(`ID: ${admin.id}`);
+    console.info(`Name: ${admin.name}`);
+    console.info(`Email: ${admin.email}`);
+    console.info(`Role: ${admin.role}`);
+    console.info(`Account Type: ${admin.accountType}`);
+    console.info(`Active: ${admin.active}`);
+    console.info('================================');
+  } finally {
+    await disconnectDatabase();
+  }
 }
+
+seedAdmin().catch((error: unknown) => {
+  console.error('Admin seed failed:', error);
+  process.exitCode = 1;
+});

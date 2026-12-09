@@ -6,6 +6,12 @@ const categorySchema = new Schema(
     giftType: { type: String, enum: ['cash', 'physical'], required: true },
     active: { type: Boolean, default: true },
     createdBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    address: {
+      type: String,
+      trim: true,
+      maxlength: 255,
+      default: '',
+    },
   },
   { timestamps: true, versionKey: 'version' },
 );
