@@ -1,16 +1,26 @@
-import mongoose from 'mongoose';
+
+import { Pool } from 'pg';
 import { env } from './env.js';
 import { logger } from './logger.js';
 
+export const pool = new Pool({
+  connectionString: env.DATABASE_URL,
+  max: 10,
+  idleTimeoutMillis: 30_000,
+  connectionTimeoutMillis: 10_000,
+});
+
+pool.on('error', (error) => {
+  logger.error({ err: error }, 'Unexpected PostgreSQL pool error');
+});
+
 export async function connectDatabase(): Promise<void> {
-  mongoose.set('sanitizeFilter', true);
-  await mongoose.connect(env.DATABASE_URL, {
-    serverSelectionTimeoutMS: 10_000,
-    autoIndex: env.NODE_ENV !== 'production',
-  });
-  logger.info('MongoDB connection established');
+  await pool.query('SELECT 1');
+  logger.info('PostgreSQL connection established');
 }
 
 export async function disconnectDatabase(): Promise<void> {
-  await mongoose.disconnect();
+  await pool.end();
+  logger.info('PostgreSQL connection closed');
 }
+
